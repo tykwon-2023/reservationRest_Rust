@@ -1,0 +1,73 @@
+rules_version = '2';
+
+// 설계 요약
+//  - phones/{휴대폰숫자}/reservations/{id} : 예약 본문. 손님은 "자기 번호 경로" 만 읽고(조회), 생성/취소만 가능.
+//      → 번호를 모르면 목록을 볼 수 없고, 전체 예약 목록(collection group)은 관리자만 읽을 수 있음.
+//  - slots/{날짜_시간_테이블번호} : 잠금 문서(개인정보 없음). 테이블 번호가 0~4 로 제한되어 시간당 5테이블을 넘길 수 없음.
+//      예약 생성 시 같은 배치(트랜잭션)에서 잠금 문서도 함께 생성되어야 하고, 이미 있으면 생성이 거부됨.
+//  - 관리자: uid 허용 목록 + 이메일 일치. 전체 읽기/수정/삭제 가능.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.uid in ['5D7vVWlvZSZpFBU0ozODLSeuuJh1']
+        && request.auth.token.email == 'dori0919@gmail.com';
+    }
+
+    function validTime(t) {
+      return t in ['11:30', '12:00', '12:30', '13:00', '13:30', '17:30', '18:00', '18:30', '19:00', '19:30', '20:00', '20:30'];
+    }
+
+    // ---------- 슬롯 잠금 (공개 읽기: 날짜/시간/번호만 있음) ----------
+    match /slots/{lockId} {
+      allow read: if true;
+      allow create: if lockId.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}:[0-9]{2}_[0-4]$')
+        && request.resource.data.keys().hasOnly(['date', 'time', 'n'])
+        && request.resource.data.date is string
+        && request.resource.data.time is string
+        && request.resource.data.n is int
+        && lockId == request.resource.data.date + '_' + request.resource.data.time + '_' + string(request.resource.data.n)
+        && validTime(request.resource.data.time);
+      // 손님의 예약 취소 시 같은 배치에서 잠금을 해제함
+      allow delete: if true;
+      allow write: if isAdmin();
+    }
+
+    // ---------- 휴대폰 번호별 예약 ----------
+    match /phones/{phoneKey}/reservations/{rid} {
+      // 번호를 아는 사람만 해당 번호의 예약을 조회 (경로 단위 get/list 만 허용, 다른 번호는 불가)
+      allow read: if true;
+
+      allow create: if phoneKey.matches('^01[0-9]{8,9}$')
+        && request.resource.data.keys().hasOnly(['date', 'time', 'people', 'name', 'phone', 'phoneKey', 'request', 'status', 'lockId', 'createdAt'])
+        && request.resource.data.phoneKey == phoneKey
+        && request.resource.data.date is string
+        && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && validTime(request.resource.data.time)
+        && request.resource.data.people is int
+        && request.resource.data.people >= 1 && request.resource.data.people <= 8
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1 && request.resource.data.name.size() <= 50
+        && request.resource.data.phone is string
+        && request.resource.data.phone.size() <= 20
+        && request.resource.data.request is string
+        && request.resource.data.request.size() <= 300
+        && request.resource.data.status == 'confirmed'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lockId == request.resource.data.date + '_' + request.resource.data.time + '_' + request.resource.data.lockId.split('_')[2]
+        && existsAfter(/databases/$(database)/documents/slots/$(request.resource.data.lockId))
+        && !exists(/databases/$(database)/documents/slots/$(request.resource.data.lockId));
+
+      // 손님은 상태를 confirmed -> cancelled 로만 바꿀 수 있음
+      allow update: if resource.data.status == 'confirmed'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'cancelled';
+    }
+
+    // ---------- 관리자: 모든 예약(collection group) 읽기/수정/삭제 ----------
+    match /{path=**}/reservations/{rid} {
+      allow read, write: if isAdmin();
+    }
+  }
+}

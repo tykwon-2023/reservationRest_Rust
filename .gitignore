@@ -1,0 +1,8 @@
+target
+dist
+.DS_Store
+*.log
+.firebase/
+firebase-debug.log
+firestore-debug.log
+dist-pages
