@@ -7,6 +7,7 @@
 //! 데이터 구조 (Vue 앱과 100% 동일)
 //! - phones/{휴대폰숫자}/reservations/{id} : 예약 본문
 //! - slots/{날짜_시간_테이블번호}           : 테이블 잠금 (번호는 0~4, 시간당 5테이블)
+//! - counters/{YYYYMMDD}                  : 날짜별 예약번호 순번 (예약번호 = YYYYMMDD-NNNN)
 
 use std::collections::HashMap;
 
@@ -236,23 +237,6 @@ fn sort_by_datetime(list: &mut [Reservation]) {
     list.sort_by(|a, b| (&a.date, &a.time).cmp(&(&b.date, &b.time)));
 }
 
-fn random_doc_id() -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut bytes = [0u8; 20];
-    if getrandom::fill(&mut bytes).is_err() {
-        // 예비: 시간 + Math.random
-        let seed = js_sys::Date::now() as u64 ^ ((js_sys::Math::random() * 1e15) as u64);
-        let mut x = seed | 1;
-        for b in bytes.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = (x & 0xff) as u8;
-        }
-    }
-    bytes.iter().map(|b| CHARS[(*b as usize) % CHARS.len()] as char).collect()
-}
-
 // ---------------- 예약 (손님) ----------------
 
 /// 선택한 날짜의 시간대별 예약된 테이블 수 { '12:00': 3 }
@@ -307,20 +291,78 @@ async fn lock_exists(lock_id: &str) -> Result<bool, FsError> {
     }
 }
 
-/// 한 테이블 번호에 대해: 잠금 확인 → 잠금 + 예약을 한 번의 원자적 배치 커밋
+/// 날짜별 예약번호 순번 counters/{YYYYMMDD}
+struct CounterState {
+    /// 현재 저장된 seq (문서가 없으면 0)
+    seq: i64,
+    exists: bool,
+    /// 문서가 있을 때의 updateTime (낙관적 동시성 사전조건)
+    update_time: String,
+}
+
+async fn read_counter(date_key: &str) -> Result<CounterState, FsError> {
+    let url = format!("{}/counters/{}?key={}", api_base(), date_key, API_KEY);
+    match get(&url, None).await {
+        Ok(doc) => {
+            let seq = doc
+                .get("fields")
+                .and_then(|f| f.get("seq"))
+                .and_then(|v| v.get("integerValue"))
+                .and_then(|v| v.as_str().and_then(|t| t.parse::<i64>().ok()).or_else(|| v.as_i64()))
+                .unwrap_or(0);
+            let update_time = doc.get("updateTime").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            Ok(CounterState { seq, exists: true, update_time })
+        }
+        Err(e) if e.code == "not-found" => Ok(CounterState { seq: 0, exists: false, update_time: String::new() }),
+        Err(e) => Err(e),
+    }
+}
+
+/// 예약번호 형식: YYYYMMDD-NNNN (예: 20261220-0001). 10000 이상이면 자릿수가 자연스럽게 늘어남
+pub fn reservation_id_of(date_key: &str, seq: i64) -> String {
+    format!("{}-{:04}", date_key, seq)
+}
+
+enum BookAttempt {
+    Ok(String),
+    /// 이 테이블 번호는 이미 사용 중 → 다음 번호
+    Taken,
+    /// 동시에 다른 예약이 순번을 먼저 가져감 → 같은 번호로 다시 시도
+    Conflict,
+}
+
+/// 한 테이블 번호에 대해: 잠금/순번 확인 → 순번 + 잠금 + 예약을 한 번의 원자적 배치 커밋
 /// (Firestore REST 의 읽기/쓰기 트랜잭션 beginTransaction 은 이 프로젝트 규칙에서 비로그인 사용자에게
-///  허용되지 않아, 같은 원자성을 보장하는 배치 커밋 + exists:false 사전조건을 사용합니다.
-///  규칙상 잠금 문서가 이미 있으면 커밋 전체가 거부되므로 같은 테이블이 중복 예약되지 않습니다.)
-/// 반환 Err.code == "taken" 이면 그 번호는 이미 사용 중 (또는 동시 예약 충돌)
-async fn try_book(data: &NewReservation, phone_key: &str, n: usize) -> Result<String, FsError> {
+///  허용되지 않아, 같은 원자성을 보장하는 배치 커밋 + currentDocument 사전조건을 사용합니다.
+///  규칙상 잠금 문서가 이미 있으면 커밋 전체가 거부되므로 같은 테이블이 중복 예약되지 않고,
+///  순번 문서는 읽은 시점 이후 바뀌지 않았을 때만 쓰이므로 예약번호가 중복되지 않습니다.)
+async fn try_book(data: &NewReservation, phone_key: &str, n: usize, date_key: &str) -> Result<BookAttempt, FsError> {
     let lock_id = lock_id_of(&data.date, &data.time, n);
     if lock_exists(&lock_id).await? {
-        return Err(FsError::new("taken", "taken"));
+        return Ok(BookAttempt::Taken);
     }
-    let res_id = random_doc_id();
+    let counter = read_counter(date_key).await?;
+    let next_seq = counter.seq + 1;
+    let res_id = reservation_id_of(date_key, next_seq);
+    let counter_precondition = if counter.exists {
+        if counter.update_time.is_empty() {
+            json!({ "exists": true })
+        } else {
+            json!({ "updateTime": counter.update_time })
+        }
+    } else {
+        json!({ "exists": false })
+    };
     let url = format!("{}:commit?key={}", api_base(), API_KEY);
     let body = json!({
         "writes": [
+            {
+                "update": {
+                    "name": format!("{}/counters/{}", docs_base(), date_key),
+                    "fields": { "seq": { "integerValue": next_seq.to_string() } }
+                },
+                "currentDocument": counter_precondition
+            },
             {
                 "update": {
                     "name": format!("{}/slots/{}", docs_base(), lock_id),
@@ -355,30 +397,50 @@ async fn try_book(data: &NewReservation, phone_key: &str, n: usize) -> Result<St
         ]
     });
     match post(&url, None, body).await {
-        Ok(_) => Ok(res_id),
+        Ok(_) => Ok(BookAttempt::Ok(res_id)),
         Err(e) => {
-            // 동시에 같은 번호를 잡은 경우 규칙에 의해 거부됨 → 잠금이 생겼는지 확인해 다음 번호로
-            if matches!(
+            if !matches!(
                 e.code.as_str(),
                 "permission-denied" | "failed-precondition" | "already-exists" | "aborted"
-            ) && lock_exists(&lock_id).await.unwrap_or(false)
-            {
-                Err(FsError::new("taken", e.message))
-            } else {
-                Err(e)
+            ) {
+                return Err(e);
             }
+            // 동시에 같은 테이블을 잡은 경우: 잠금이 생겼으면 다음 번호로
+            if lock_exists(&lock_id).await.unwrap_or(false) {
+                return Ok(BookAttempt::Taken);
+            }
+            // 잠금은 그대로인데 순번이 바뀌었으면 다른 예약과의 순번 충돌 → 다시 시도
+            if let Ok(now) = read_counter(date_key).await {
+                if now.exists != counter.exists || now.update_time != counter.update_time {
+                    return Ok(BookAttempt::Conflict);
+                }
+            }
+            Err(e)
         }
     }
 }
 
-/// 예약 추가. 비어있는 테이블 번호를 순서대로 시도. 성공 시 예약번호(id) 반환
+const MAX_CONFLICT_RETRIES: usize = 8;
+
+/// 예약 추가. 비어있는 테이블 번호를 순서대로 시도. 성공 시 예약번호(YYYYMMDD-NNNN) 반환
 pub async fn add_reservation(data: &NewReservation) -> Result<String, FsError> {
     let phone_key = phone_key_of(&data.phone);
-    for n in 0..TABLES_PER_SLOT {
-        match try_book(data, &phone_key, n).await {
-            Ok(id) => return Ok(id),
-            Err(e) if e.is_taken() => continue,
-            Err(e) => return Err(e),
+    let date_key = data.date.replace('-', "");
+    let mut conflicts = 0usize;
+    let mut n = 0usize;
+    while n < TABLES_PER_SLOT {
+        match try_book(data, &phone_key, n, &date_key).await? {
+            BookAttempt::Ok(id) => return Ok(id),
+            BookAttempt::Taken => n += 1,
+            BookAttempt::Conflict => {
+                conflicts += 1;
+                if conflicts > MAX_CONFLICT_RETRIES {
+                    return Err(FsError::new(
+                        "aborted",
+                        "동시에 처리 중인 예약이 많습니다. 잠시 후 다시 시도해 주세요.",
+                    ));
+                }
+            }
         }
     }
     Err(FsError::new("full", "선택한 시간은 예약이 마감되었습니다."))

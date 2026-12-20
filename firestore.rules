@@ -34,6 +34,22 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // ---------- 날짜별 예약번호 순번 ----------
+    // counters/{YYYYMMDD}.seq 는 해당 날짜의 마지막 예약 일련번호. 예약 생성과 같은 배치/트랜잭션에서
+    // 1 로 생성하거나 정확히 +1 만 증가시킬 수 있음. 예약번호 = YYYYMMDD-NNNN (예: 20261220-0001)
+    match /counters/{dateKey} {
+      allow get: if true;
+      allow create: if dateKey.matches('^[0-9]{8}$')
+        && request.resource.data.keys().hasOnly(['seq'])
+        && request.resource.data.seq is int
+        && request.resource.data.seq == 1;
+      allow update: if dateKey.matches('^[0-9]{8}$')
+        && request.resource.data.keys().hasOnly(['seq'])
+        && request.resource.data.seq is int
+        && request.resource.data.seq == resource.data.seq + 1;
+      allow delete: if isAdmin();
+    }
+
     // ---------- 휴대폰 번호별 예약 ----------
     match /phones/{phoneKey}/reservations/{rid} {
       // 번호를 아는 사람만 해당 번호의 예약을 조회 (경로 단위 get/list 만 허용, 다른 번호는 불가)
